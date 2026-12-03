@@ -1,6 +1,9 @@
 {
  "attempts": {},
- "consecutive_failures": 2,
+ "consecutive_failures": 0,
  "last_run_date": "2026-12-03",
- "seen": {}
+ "seen": {
+  "CG-DL-E-05112026-277713": "2026-12-03T10:13:19+05:30",
+  "CG-DL-E-20112026-278085": "2026-12-03T10:12:56+05:30"
+ }
 }
