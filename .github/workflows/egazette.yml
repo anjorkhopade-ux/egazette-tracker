@@ -3,7 +3,7 @@ on:
   schedule:
     # Every 15 minutes. Odd minutes (4, 19, 34, 49) avoid GitHub's busy
     # top-of-the-hour slot, so runs are delayed less often.
-    - cron: "4,19,34,49 * * * *"
+    - cron: "11,41 * * * *"
   workflow_dispatch: {}   # adds a "Run workflow" button for testing
 
 # never run two copies at once (they would both email the same gazette)
