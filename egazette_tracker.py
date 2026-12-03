@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import shutil
 import smtplib
 import sys
 import time
@@ -59,6 +60,8 @@ MINISTRY_KEYWORDS = [
 ]
 
 MAX_PAGES = 5            # how many pages of the "recent uploads" list to read
+SEARCH_DAYS = 2          # backup route: search Extraordinary gazettes from the last N days
+SEARCH_MAX_PAGES = 30    # backup route: max result pages to read
 MAX_ITEMS_PER_RUN = 8    # cap per run; anything left over is picked up next run
 MAX_ATTEMPTS = 3         # if PDF/AI keeps failing, email without the summary after this many runs
 ATTACH_PDF_MAX_MB = 8    # attach the PDF to the email if it is smaller than this
@@ -248,23 +251,73 @@ def derive_pdf_url(gazette_id):
     return f"https://egazette.gov.in/WriteReadData/{year}/{number}.pdf"
 
 
-def form_fields(soup):
+BASE = "https://egazette.gov.in/"
+SKIP_ALWAYS = {"btnStandard", "btn_Reforms", "btnHindi"}
+SKIP_SEARCHMENU = {"btnGazetteID", "btnContentID", "btnMinistry", "btnBill",
+                   "btnNotification", "btnPublish", "btneSearch"}
+DEBUG_DIR = "debug"
+
+
+def save_debug(name, text):
+    os.makedirs(DEBUG_DIR, exist_ok=True)
+    with open(os.path.join(DEBUG_DIR, name), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def is_error_page(r):
+    return "error.aspx" in r.url.lower() or "pagenotfound" in r.text.lower()
+
+
+def form_data(soup, skip=()):
+    """All fields of the page's ASP.NET form, the way a browser would send them."""
     form = soup.find("form")
-    if not form:
-        return None, []
+    if form is None:
+        return None, None
     data = []
     for tag in form.find_all(["input", "select"]):
         name = tag.get("name")
         if not name:
             continue
         if tag.name == "input":
-            if tag.get("type") in ("submit", "image", "button", "checkbox", "radio"):
+            if (tag.get("type") in ("image", "checkbox", "radio")
+                    or name in SKIP_ALWAYS or name in skip):
                 continue
             data.append((name, tag.get("value") or ""))
         else:
-            opt = tag.find("option", selected=True) or tag.find("option")
-            data.append((name, (opt.get("value") or opt.get_text(strip=True)) if opt else ""))
+            if name == "ddlMinistry":
+                value = "Select Ministry"
+            elif name == "ddlDepartment":
+                value = "Select Department"
+            elif name == "ddlOffice":
+                value = "Select Office"
+            else:
+                opt = tag.find("option", selected=True)
+                value = (opt.get("value") or "") if opt else ""
+            data.append((name, value))
     return form.get("action") or "", data
+
+
+def set_field(data, key, value):
+    out = [(k, v) for k, v in data if k != key]
+    out.append((key, value))
+    return out
+
+
+def postback(session, soup, url, fields=(), skip=(), drop_buttons=False, name="post"):
+    action, data = form_data(soup, skip)
+    if data is None:
+        raise RuntimeError(f"no form found on {url}")
+    if drop_buttons:   # a pager click must not also "press" the other buttons
+        form = soup.find("form")
+        buttons = {i.get("name") for i in form.find_all("input", type="submit")}
+        data = [(k, v) for k, v in data if k not in buttons]
+    for k, v in fields:
+        data = set_field(data, k, v)
+    r = http(session, "POST", urljoin(url, action), data=data, headers={"Referer": url})
+    save_debug(f"{name}.html", r.text)
+    if is_error_page(r):
+        raise RuntimeError(f"site returned its error page after {name}")
+    return BeautifulSoup(r.text, "html.parser"), r.url
 
 
 def next_page_target(soup, page_no):
@@ -277,53 +330,114 @@ def next_page_target(soup, page_no):
     return None
 
 
-def fetch_recent(session):
-    """Return all rows from the first MAX_PAGES pages of the recent uploads list."""
-    r = http(session, "GET", RECENT_URL)
-    soup = BeautifulSoup(r.text, "html.parser")
-    rows = parse_listing(soup, r.url)
-
-    if not rows:
-        # The site sometimes needs a session started from the home page first.
-        log("No table on first try - starting a fresh session via the home page")
-        home = http(session, "GET", "https://egazette.gov.in/")
-        base = home.url.rsplit("/", 1)[0] + "/"
-        r = http(session, "GET", urljoin(base, "RecentUploads.aspx?Category=6"))
-        soup = BeautifulSoup(r.text, "html.parser")
-        rows = parse_listing(soup, r.url)
-
-    if not rows:
-        with open("last_page.html", "w", encoding="utf-8") as f:
-            f.write(r.text)
-        raise RuntimeError("Page loaded but no gazette table was found "
-                           "(the page has been saved as last_page.html in the run's artifacts)")
-
-    url = r.url
-    for page_no in range(1, MAX_PAGES):
+def read_all_pages(session, soup, url, max_pages, label):
+    rows = parse_listing(soup, url)
+    for page_no in range(1, max_pages):
         target = next_page_target(soup, page_no)
         if not target:
             break
-        action, data = form_fields(soup)
-        data = [(k, v) for k, v in data if k not in ("__EVENTTARGET", "__EVENTARGUMENT")]
-        data += [("__EVENTTARGET", target[0]), ("__EVENTARGUMENT", target[1])]
         try:
-            r = http(session, "POST", urljoin(url, action), data=data, headers={"Referer": url})
+            soup, url = postback(session, soup, url,
+                                 fields=[("__EVENTTARGET", target[0]), ("__EVENTARGUMENT", target[1])],
+                                 drop_buttons=True, name=f"{label}_page{page_no + 1}")
         except RuntimeError as e:
-            log(f"Could not open page {page_no + 1}: {e}")
+            log(f"  could not open page {page_no + 1}: {e}")
             break
-        soup = BeautifulSoup(r.text, "html.parser")
-        more = parse_listing(soup, r.url)
+        more = parse_listing(soup, url)
         if not more:
             break
         rows += more
-        url = r.url
-    # de-duplicate, keep order
-    seen, out = set(), []
-    for row in rows:
-        if row["gazette_id"] not in seen:
-            seen.add(row["gazette_id"])
-            out.append(row)
-    return out
+    return rows
+
+
+def open_home(session):
+    r = http(session, "GET", BASE)
+    save_debug("1_home.html", r.text)
+    return BeautifulSoup(r.text, "html.parser"), r.url
+
+
+def via_recent_uploads(session):
+    """Route 1: home page -> the 'Recent Uploads' page, like a person clicking."""
+    soup, home_url = open_home(session)
+    candidates = []
+    for a in soup.find_all("a"):
+        href = a.get("href") or ""
+        if "recentupload" in href.lower():
+            candidates.append(urljoin(home_url, href))
+    candidates.append(urljoin(home_url, "RecentUploads.aspx?Category=6"))
+    tried = set()
+    for url in candidates:
+        if url in tried:
+            continue
+        tried.add(url)
+        r = http(session, "GET", url, headers={"Referer": home_url})
+        save_debug(f"2_recent_{len(tried)}.html", r.text)
+        if is_error_page(r):
+            log(f"  {url} -> site error page")
+            continue
+        page = BeautifulSoup(r.text, "html.parser")
+        rows = read_all_pages(session, page, r.url, MAX_PAGES, "recent")
+        if rows:
+            return rows
+        log(f"  {url} -> no gazette table")
+    return []
+
+
+def via_category_search(session):
+    """Route 2: home -> Search -> 'Search by Category' -> Extra Ordinary, last few days."""
+    soup, url = open_home(session)
+    soup, url = postback(session, soup, url, name="3_searchmenu",
+                         fields=[("__EVENTTARGET", "sgzt"), ("__EVENTARGUMENT", ""),
+                                 ("ddlkeyword", "Select Keyword")])
+    soup, url = postback(session, soup, url, skip=SKIP_SEARCHMENU, name="4_searchcategory")
+    soup, url = postback(session, soup, url, name="5_category_selected",
+                         fields=[("__EVENTTARGET", "ddlGazetteCategory"),
+                                 ("ddlGazetteCategory", "Extra Ordinary")])
+    today = datetime.now(IST)
+    date_from = (today - timedelta(days=SEARCH_DAYS - 1)).strftime("%d-%b-%Y")
+    date_to = today.strftime("%d-%b-%Y")
+    action, data = form_data(soup)
+    for k, v in [("__EVENTTARGET", ""), ("__EVENTARGUMENT", ""),
+                 ("ddlGazetteCategory", "Extra Ordinary"),
+                 ("txtDateFrom", date_from), ("txtDateTo", date_to)]:
+        data = set_field(data, k, v)
+    data += [("ImgSubmitDetails.x", "63"), ("ImgSubmitDetails.y", "22")]
+    r = http(session, "POST", urljoin(url, action), data=data, headers={"Referer": url})
+    save_debug("6_results.html", r.text)
+    if is_error_page(r):
+        raise RuntimeError("site returned its error page for the search results")
+    log(f"  searching Extraordinary gazettes {date_from} to {date_to}")
+    return read_all_pages(session, BeautifulSoup(r.text, "html.parser"), r.url,
+                          SEARCH_MAX_PAGES, "results")
+
+
+def fetch_recent(session):
+    """Return the list of recent gazettes, trying each route until one works."""
+    if os.path.isdir(DEBUG_DIR):
+        shutil.rmtree(DEBUG_DIR)
+    errors = []
+    for name, route in (("Recent Uploads page", via_recent_uploads),
+                        ("Search by Category", via_category_search)):
+        log(f"Trying route: {name}")
+        try:
+            session.cookies.clear()
+            rows = route(session)
+        except Exception as e:
+            log(f"  failed: {e}")
+            errors.append(f"{name}: {e}")
+            continue
+        if rows:
+            log(f"  worked: {len(rows)} gazettes")
+            shutil.rmtree(DEBUG_DIR, ignore_errors=True)   # only keep debug pages on failure
+            seen, out = set(), []
+            for row in rows:
+                if row["gazette_id"] not in seen:
+                    seen.add(row["gazette_id"])
+                    out.append(row)
+            return out
+        errors.append(f"{name}: no gazette table found")
+    raise RuntimeError("Could not read the gazette list. " + " | ".join(errors) +
+                       " (pages saved in the run's 'debug-page' download)")
 
 
 def download_pdf(session, item):
