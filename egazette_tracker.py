@@ -57,6 +57,7 @@ MINISTRY_KEYWORDS = [
     "insolvency and bankruptcy",
     "international financial services",
     "chartered accountants",
+    "Commerce and Industry",
 ]
 
 MAX_PAGES = 5            # how many pages of the "recent uploads" list to read
