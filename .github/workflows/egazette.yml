@@ -58,6 +58,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: debug-page
-          path: last_page.html
+          path: debug/
           if-no-files-found: ignore
           retention-days: 7
