@@ -60,7 +60,7 @@ MINISTRY_KEYWORDS = [
 ]
 
 MAX_PAGES = 5            # how many pages of the "recent uploads" list to read
-SEARCH_DAYS = 2          # backup route: search Extraordinary gazettes from the last N days
+SEARCH_DAYS = 3          # backup route: search Extraordinary gazettes from the last N days
 SEARCH_MAX_PAGES = 30    # backup route: max result pages to read
 MAX_ITEMS_PER_RUN = 8    # cap per run; anything left over is picked up next run
 MAX_ATTEMPTS = 3         # if PDF/AI keeps failing, email without the summary after this many runs
@@ -411,13 +411,22 @@ def via_category_search(session):
                           SEARCH_MAX_PAGES, "results")
 
 
+def date_summary(rows):
+    """e.g. '03-Dec-2026: 41, 02-Dec-2026: 112' - shows which days were actually seen."""
+    counts = {}
+    for r in rows:
+        d = r["issue_date"] or r["publish_date"] or "?"
+        counts[d] = counts.get(d, 0) + 1
+    return ", ".join(f"{d}: {n}" for d, n in list(counts.items())[:8]) or "none"
+
+
 def fetch_recent(session):
-    """Return the list of recent gazettes, trying each route until one works."""
+    """Read BOTH routes every run and combine them, so nothing recent is missed."""
     if os.path.isdir(DEBUG_DIR):
         shutil.rmtree(DEBUG_DIR)
-    errors = []
+    errors, combined, seen = [], [], set()
     for name, route in (("Recent Uploads page", via_recent_uploads),
-                        ("Search by Category", via_category_search)):
+                        ("Search by Category (last %d days)" % SEARCH_DAYS, via_category_search)):
         log(f"Trying route: {name}")
         try:
             session.cookies.clear()
@@ -426,18 +435,24 @@ def fetch_recent(session):
             log(f"  failed: {e}")
             errors.append(f"{name}: {e}")
             continue
-        if rows:
-            log(f"  worked: {len(rows)} gazettes")
-            shutil.rmtree(DEBUG_DIR, ignore_errors=True)   # only keep debug pages on failure
-            seen, out = set(), []
-            for row in rows:
-                if row["gazette_id"] not in seen:
-                    seen.add(row["gazette_id"])
-                    out.append(row)
-            return out
-        errors.append(f"{name}: no gazette table found")
-    raise RuntimeError("Could not read the gazette list. " + " | ".join(errors) +
-                       " (pages saved in the run's 'debug-page' download)")
+        if not rows:
+            log("  no gazette table found")
+            errors.append(f"{name}: no gazette table found")
+            continue
+        new = []
+        for r in rows:
+            if r["gazette_id"] not in seen:
+                seen.add(r["gazette_id"])
+                new.append(r)
+        combined += new
+        log(f"  got {len(rows)} gazettes ({len(new)} not already seen in this run)")
+        log(f"  dates: {date_summary(rows)}")
+    if not combined:
+        raise RuntimeError("Could not read the gazette list. " + " | ".join(errors) +
+                           " (pages saved in the run's 'debug-page' download)")
+    if errors:
+        log("Note - one route failed, the other worked: " + " | ".join(errors))
+    return combined
 
 
 def download_pdf(session, item):
