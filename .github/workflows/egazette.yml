@@ -1,5 +1,4 @@
 name: eGazette Tracker
-
 on:
   schedule:
     # Every 15 minutes. Odd minutes (4, 19, 34, 49) avoid GitHub's busy
