@@ -1,5 +1,7 @@
 {
- "attempts": {},
+ "attempts": {
+  "CG-DL-E-08122026-278517": 1
+ },
  "consecutive_failures": 0,
  "last_run_date": "2026-12-08",
  "seen": {
